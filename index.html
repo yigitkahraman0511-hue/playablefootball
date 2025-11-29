@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>3D Mini Football — Prototype</title>
+
+<!-- three.js (r152+ uyumlu bir CDN) -->
+<script src="https://unpkg.com/three@0.152.2/build/three.min.js"></script>
+
+<style>
+  html,body{height:100%;margin:0;background:#071623;color:#eaf6f6;font-family:Inter,Arial,Helvetica,sans-serif}
+  #container{width:100%;height:100%;position:relative;overflow:hidden}
+  canvas{display:block}
+
+  /* UI */
+  .ui {
+    position:absolute; left:12px; top:12px; z-index:20; display:flex; gap:8px; align-items:center;
+  }
+  .ui .btn { background:#0fb; color:#022; padding:8px 10px; border-radius:8px; border:none; font-weight:700; cursor:pointer; box-shadow:0 6px 18px rgba(0,0,0,0.4) }
+  .ui .small { color:rgba(255,255,255,0.7); font-size:13px }
+
+  /* score/time panel */
+  .panel { position:absolute; right:12px; top:12px; z-index:20; background:rgba(255,255,255,0.03); padding:10px 12px; border-radius:10px; min-width:120px; text-align:center; color:#dff; }
+  .panel .big { font-weight:800; font-size:18px; }
+
+  /* mobile controls */
+  .joy-left, .joy-right, .shootBtn {
+    position:absolute; z-index:30; touch-action:none;
+  }
+  .joy-left { left:18px; bottom:18px; width:120px; height:120px; border-radius:60px; background:rgba(255,255,255,0.06); display:flex;align-items:center;justify-content:center; }
+  .joy-thumb { width:46px; height:46px; background:rgba(255,255,255,0.18); border-radius:50%; transform:translate(0,0); transition:transform 0.02s linear; }
+  .joy-right { right:18px; bottom:18px; width:80px; height:80px; border-radius:40px; background:rgba(255,255,255,0.04); display:flex;align-items:center;justify-content:center; }
+  .shootBtn { right:18px; bottom:120px; width:84px; height:84px; background:linear-gradient(135deg,#ff6b6b,#ffb86b); border-radius:42px; display:flex;align-items:center;justify-content:center; color:#081516; font-weight:800; font-size:18px; box-shadow:0 8px 24px rgba(255,120,90,0.14); }
+
+  /* small message */
+  .msg { position:absolute; left:50%; bottom:16px; transform:translateX(-50%); z-index:25; background:rgba(0,0,0,0.4); color:#fff; padding:8px 12px; border-radius:8px; font-weight:700; }
+  @media(min-width:900px){
+    .joy-left,.joy-right,.shootBtn{display:none}
+  }
+</style>
+</head>
+<body>
+<div id="container"></div>
+
+<div class="ui">
+  <button id="resetBtn" class="btn">Reset</button>
+  <div class="small">WASD / Arrow = hareket • Space = şut</div>
+</div>
+
+<div class="panel" id="panel">
+  <div class="small">Score</div>
+  <div class="big" id="score">0 - 0</div>
+  <div class="small" id="time">00:00</div>
+</div>
+
+<!-- Mobile controls -->
+<div class="joy-left" id="joyLeft"><div class="joy-thumb" id="joyLeftThumb"></div></div>
+<div class="joy-right" id="joyRight"><div style="width:42px;height:42px;border-radius:21px;background:rgba(255,255,255,0.06)"></div></div>
+<div class="shootBtn" id="shootBtn">ŞUT</div>
+
+<div class="msg" id="msg" style="display:none"></div>
+
+<script>
+/* ========= 3D FOOTBALL PROTOTYPE =========
+ - three.js ile basit 3B saha
+ - oyuncu (mavi) kontrolü, top (beyaz) fiziği (basit)
+ - kamera üçüncü şahıs, top/oyuncu çarpışma, şut fonksiyonu
+ - mobil joystick (left: movement, right: sprint/touch placeholder), shoot button
+ - tek dosya, çalıştırmak için herhangi bir HTTP sunucusu (veya doğrudan tarayıcı)
+========================================= */
+
+const container = document.getElementById('container');
+let scene, camera, renderer, clock;
+let player, ball, ground, light;
+let keys = {};
+let score = [0,0];
+let matchTime = 0; // seconds simulated
+let isPlaying = true;
+let lastShotTime = 0;
+
+init();
+animate();
+
+function init(){
+  // scene & camera
+  scene = new THREE.Scene();
+  scene.fog = new THREE.Fog(0x071623, 60, 220);
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+  camera.position.set(0,6,12);
+
+  // renderer
+  renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  container.appendChild(renderer.domElement);
+
+  // clock
+  clock = new THREE.Clock();
+
+  // lights
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.8);
+  hemi.position.set(0,50,0);
+  scene.add(hemi);
+  light = new THREE.DirectionalLight(0xffffff, 0.8);
+  light.position.set(10,30,20);
+  light.castShadow = true;
+  light.shadow.camera.top = 25;
+  light.shadow.camera.bottom = -25;
+  light.shadow.camera.left = -25;
+  light.shadow.camera.right = 25;
+  scene.add(light);
+
+  // ground (football pitch)
+  const ggeo = new THREE.PlaneGeometry(80, 50);
+  const gmat = new THREE.MeshStandardMaterial({color:0x0a6f3d, roughness:0.8});
+  ground = new THREE.Mesh(ggeo, gmat);
+  ground.rotation.x = -Math.PI/2;
+  ground.receiveShadow = true;
+  scene.add(ground);
+
+  // boundaries - visual lines
+  const lineMat = new THREE.LineBasicMaterial({color:0xffffff, linewidth:2});
+  const border = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(-40,0.01,-25), new THREE.Vector3(40,0.01,-25),
+    new THREE.Vector3(40,0.01,25), new THREE.Vector3(-40,0.01,25),
+    new THREE.Vector3(-40,0.01,-25)
+  ]);
+  const borderLine = new THREE.Line(border, lineMat);
+  scene.add(borderLine);
+
+  // center circle line
+  const circle = new THREE.CircleGeometry(7, 48);
+  circle.vertices = circle.attributes?.position?.array ? [] : null;
+  const circleMat = new THREE.LineBasicMaterial({color:0xffffff});
+  const circleGeom = new THREE.CircleGeometry(7, 48);
+  circleGeom.vertices.shift && circleGeom.vertices.shift(); // not used
+  const circleLine = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(circleGeom.getAttribute('position').array ? [] : []));
+  // Instead draw by param:
+  const pts = [];
+  for(let i=0;i<64;i++){
+    const a = i/64*Math.PI*2;
+    pts.push(new THREE.Vector3(Math.cos(a)*7, 0.02, Math.sin(a)*7));
+  }
+  const circG = new THREE.BufferGeometry().setFromPoints(pts);
+  const circ = new THREE.Line(circG, circleMat);
+  scene.add(circ);
+
+  // goals (simple boxes)
+  const goalMat = new THREE.MeshStandardMaterial({color:0xffffff});
+  const g1 = new THREE.Mesh(new THREE.BoxGeometry(6,2,0.4), goalMat);
+  g1.position.set(38,1,-7);
+  scene.add(g1);
+  const g2 = g1.clone(); g2.position.set(38,1,7); scene.add(g2);
+
+  // player (blue sphere)
+  const pGeo = new THREE.SphereGeometry(0.9, 20, 20);
+  const pMat = new THREE.MeshStandardMaterial({color:0x2a9df4, roughness:0.5});
+  player = new THREE.Mesh(pGeo, pMat);
+  player.position.set(0,0.9,0);
+  player.castShadow = true;
+  scene.add(player);
+  player.velocity = new THREE.Vector3();
+
+  // opponent (red) as simple NPC
+  const oppGeo = new THREE.SphereGeometry(0.9, 20, 20);
+  const oppMat = new THREE.MeshStandardMaterial({color:0xe86161, roughness:0.6});
+  const opponent = new THREE.Mesh(oppGeo, oppMat);
+  opponent.position.set(10,0.9,0);
+  opponent.power = 75;
+  scene.add(opponent);
+
+  // ball
+  const bGeo = new THREE.SphereGeometry(0.45, 16, 16);
+  const bMat = new THREE.MeshStandardMaterial({color:0xf7f7f7, metalness:0.1, roughness:0.6});
+  ball = new THREE.Mesh(bGeo, bMat);
+  ball.position.set(2,0.45,0);
+  ball.castShadow = true;
+  scene.add(ball);
+  ball.velocity = new THREE.Vector3();
+
+  // shadows
+  renderer.shadowMap.enabled = true;
+  player.castShadow = true;
+  ball.castShadow = true;
+  ground.receiveShadow = true;
+
+  // camera follow pivot
+  cameraPivot = new THREE.Object3D();
+  scene.add(cameraPivot);
+
+  // event listeners
+  window.addEventListener('resize', onWindowResize);
+  window.addEventListener('keydown', (e)=> { keys[e.code] = true; });
+  window.addEventListener('keyup', (e)=> { keys[e.code] = false; });
+  window.addEventListener('blur', ()=> keys = {});
+  document.getElementById('resetBtn').addEventListener('click', resetPositions);
+
+  // mobile controls
+  setupMobileControls();
+
+  // initial UI
+  updateScoreUI();
+  setMsg("3D Mini Football — oynatmak için hareket et ve şutla gol at!");
+}
+
+function resetPositions(){
+  player.position.set(0,0.9,0);
+  player.velocity.set(0,0,0);
+  ball.position.set(2,0.45,0);
+  ball.velocity.set(0,0,0);
+  score = [0,0];
+  matchTime = 0;
+  updateScoreUI();
+  setMsg("Pozisyon sıfırlandı.");
+}
+
+function onWindowResize(){
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+// simple UI helpers
+function updateScoreUI(){
+  document.getElementById('score').textContent = score[0] + ' - ' + score[1];
+}
+function setMsg(txt, t=2200){
+  const m = document.getElementById('msg');
+  m.textContent = txt; m.style.display = 'block';
+  clearTimeout(m._to);
+  if(t>0) m._to = setTimeout(()=> m.style.display='none', t);
+}
+
+// Mobile joystick & shoot
+let joyState = {x:0,y:0,down:false};
+function setupMobileControls(){
+  const jl = document.getElementById('joyLeft');
+  const thumb = document.getElementById('joyLeftThumb');
+  const jr = document.getElementById('joyRight');
+  const shootBtn = document.getElementById('shootBtn');
+
+  // Left joystick handlers
+  jl.addEventListener('pointerdown', startJoy);
+  jl.addEventListener('pointermove', moveJoy);
+  jl.addEventListener('pointerup', endJoy);
+  jl.addEventListener('pointercancel', endJoy);
+  jl.addEventListener('pointerleave', endJoy);
+
+  function startJoy(e){
+    jl.setPointerCapture(e.pointerId);
+    joyState.down = true;
+    moveJoy(e);
+  }
+  function moveJoy(e){
+    if(!joyState.down) return;
+    const rect = jl.getBoundingClientRect();
+    const cx = rect.left + rect.width/2;
+    const cy = rect.top + rect.height/2;
+    const dx = (e.clientX - cx)/ (rect.width/2);
+    const dy = (e.clientY - cy)/ (rect.height/2);
+    const len = Math.hypot(dx,dy);
+    const mx = len>1 ? dx/len : dx;
+    const my = len>1 ? dy/len : dy;
+    joyState.x = mx; joyState.y = my;
+    thumb.style.transform = `translate(${mx*32}px,${my*32}px)`;
+  }
+  function endJoy(e){
+    joyState.down = false;
+    joyState.x = 0; joyState.y = 0;
+    thumb.style.transform = `translate(0px,0px)`;
+  }
+
+  // Right touch: sprint placeholder -> increase speed if pressed
+  jr.addEventListener('pointerdown', ()=> { jr.style.background = 'rgba(255,255,255,0.12)'; jr._down = true; });
+  jr.addEventListener('pointerup', ()=> { jr.style.background = 'rgba(255,255,255,0.04)'; jr._down = false; });
+  jr.addEventListener('pointercancel', ()=> { jr.style.background = 'rgba(255,255,255,0.04)'; jr._down = false; });
+
+  // Shoot button
+  shootBtn.addEventListener('pointerdown', ()=>{
+    doShoot();
+    shootBtn.style.transform = 'scale(0.96)';
+    setTimeout(()=>shootBtn.style.transform='scale(1)',120);
+  });
+}
+
+// core physics/update
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.04); // cap dt
+  if(isPlaying) update(dt);
+  renderer.render(scene, camera);
+}
+
+function update(dt){
+  // controls: WASD or joystick
+  let move = new THREE.Vector3();
+  const speedBase = 6;
+  let speed = speedBase;
+  if(keys['ShiftLeft'] || keys['ShiftRight']) speed = 9;
+  // keyboard
+  if(keys['KeyW'] || keys['ArrowUp']) move.z -= 1;
+  if(keys['KeyS'] || keys['ArrowDown']) move.z += 1;
+  if(keys['KeyA'] || keys['ArrowLeft']) move.x -= 1;
+  if(keys['KeyD'] || keys['ArrowRight']) move.x += 1;
+  // mobile joystick overrides
+  if(Math.abs(joyState.x) > 0.01 || Math.abs(joyState.y) > 0.01){
+    move.x = joyState.x;
+    move.z = -joyState.y; // invert Y for natural forward
+    // if right touch pressed, sprint
+    const jr = document.getElementById('joyRight');
+    if(jr._down) speed = 10;
+  }
+  if(move.length()>0){
+    move.normalize();
+    // local movement (relative to camera forward)
+    // compute camera forward on XZ plane
+    const camForward = new THREE.Vector3();
+    camera.getWorldDirection(camForward);
+    camForward.y = 0; camForward.normalize();
+    const camRight = new THREE.Vector3().crossVectors(new THREE.Vector3(0,1,0), camForward).normalize();
+    const worldMove = new THREE.Vector3();
+    worldMove.addScaledVector(camForward, -move.z);
+    worldMove.addScaledVector(camRight, move.x);
+    player.velocity.lerp(worldMove.multiplyScalar(speed), 0.25);
+  } else {
+    // friction
+    player.velocity.multiplyScalar(0.85);
+    if(player.velocity.length() < 0.02) player.velocity.set(0,0,0);
+  }
+
+  // integrate player
+  player.position.addScaledVector(player.velocity, dt);
+
+  // keep player inside pitch bounds
+  player.position.x = clamp(player.position.x, -38, 38);
+  player.position.z = clamp(player.position.z, -23, 23);
+
+  // ball physics simple
+  // ball friction
+  ball.velocity.multiplyScalar( Math.max(0, 1 - dt*1.2) );
+  // gravity on Y (but ball stays on ground)
+  ball.position.addScaledVector(ball.velocity, dt);
+
+  // collision player-ball: if near, the ball "sticks" slightly or receives push
+  const rel = new THREE.Vector3().subVectors(ball.position, player.position);
+  const dist = rel.length();
+  if(dist < 1.5){
+    // relative velocity
+    // push ball in player's forward direction when moving
+    const push = player.velocity.clone();
+    if(push.length() < 0.05){
+      // slight nudge away
+      push.copy(rel).setY(0).normalize().multiplyScalar(0.6);
+    } else {
+      push.multiplyScalar(1.2);
+    }
+    ball.velocity.add(push);
+    // move ball a bit to avoid sticking
+    const overlap = 1.5 - dist;
+    ball.position.addScaledVector(rel.normalize().multiplyScalar(-1), overlap*0.6);
+  }
+
+  // simple opponent AI: chase ball if near
+  // (we made only one opponent earlier)
+  const opp = scene.children.find(o=>o.material && o.material.color && o.material.color.getHex && o.material.color.getHex() === 0xe86161);
+  if(opp){
+    const toBall = new THREE.Vector3().subVectors(ball.position, opp.position);
+    if(toBall.length() < 12){
+      opp.position.addScaledVector(toBall.normalize(), dt * 3.2);
+    } else {
+      // patrol
+      const home = new THREE.Vector3(10,0.9,0);
+      const toHome = new THREE.Vector3().subVectors(home, opp.position);
+      opp.position.addScaledVector(toHome.normalize(), dt * 1.2);
+    }
+  }
+
+  // goal detection (when ball crosses goal plane X>37 and Z near goal)
+  if(ball.position.x > 37.5 && Math.abs(ball.position.z) < 9){
+    // player goal? decide who scored based on ball last touched (approx: nearest player)
+    const distToPlayer = player.position.distanceTo(ball.position);
+    const distToOpp = opp ? opp.position.distanceTo(ball.position) : 999;
+    if(distToPlayer < distToOpp){
+      // player (blue) scored: left team
+      score[0] += 1;
+      setMsg("GOL! Sen attın 🎉");
+    } else {
+      score[1] += 1;
+      setMsg("Rakip attı...");
+    }
+    updateScoreUI();
+    // reset ball and positions
+    resetAfterGoal();
+  }
+
+  // time update
+  matchTime += dt;
+  const minutes = Math.floor(matchTime/60);
+  const seconds = Math.floor(matchTime%60).toString().padStart(2,'0');
+  document.getElementById('time').textContent = minutes + ":" + seconds;
+
+  // camera follow (smooth)
+  const camTarget = new THREE.Vector3().copy(player.position).add(new THREE.Vector3(0,2,6).applyAxisAngle(new THREE.Vector3(0,1,0), 0));
+  camera.position.lerp(camTarget, 0.12);
+  camera.lookAt( player.position.x, player.position.y+1.2, player.position.z );
+}
+
+// reset after goal
+function resetAfterGoal(){
+  player.position.set(0,0.9,0);
+  player.velocity.set(0,0,0);
+  ball.position.set(2,0.45, (Math.random()*4-2));
+  ball.velocity.set(0,0,0);
+  matchTime = 0;
+}
+
+// shooting function (space or shoot button)
+function doShoot(){
+  const now = performance.now();
+  if(now - lastShotTime < 400) return; // rate-limit
+  lastShotTime = now;
+  // shoot direction = camera forward projected to XZ
+  const camForward = new THREE.Vector3();
+  camera.getWorldDirection(camForward);
+  camForward.y = 0; camForward.normalize();
+  // shoot power depends on sprint (shift) or right touch pressed
+  let power = 12;
+  if(keys['ShiftLeft'] || keys['ShiftRight']) power = 18;
+  const jr = document.getElementById('joyRight');
+  if(jr._down) power = 18;
+  // apply impulse if close to ball
+  const d = player.position.distanceTo(ball.position);
+  if(d < 2.2){
+    ball.velocity.addScaledVector(camForward, power);
+    setMsg("Şutlandı!");
+  } else {
+    // long range shot: small effect
+    ball.velocity.addScaledVector(camForward, power*0.35);
+    setMsg("Uzaktan şut!");
+  }
+}
+window.addEventListener('keydown', (e)=>{ if(e.code==='Space') { e.preventDefault(); doShoot(); } });
+
+// mobile shoot button mapped earlier
+document.getElementById('shootBtn').addEventListener('click', doShoot);
+
+// prevent touch scrolling
+document.addEventListener('touchmove', function(e){ e.preventDefault(); }, {passive:false});
+
+// helpers
+function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+
+// initial reset
+resetPositions();
+
+</script>
+</body>
+</html>
